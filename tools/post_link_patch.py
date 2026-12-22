@@ -538,8 +538,10 @@ def section_table_end(pe):
 
 
 # We link ICC 5.0.115's cpu_disp_mt.obj; BW1 shipped the 5.0.1 beta's. The
-# banner differs, as do ten code bytes below. 1.1, 1.2, 1.3 and Creature Isle
-# ship the same object (Creature Isle's rebuilt header has no exestr comments).
+# banner differs, as do ten code bytes, which tools/patch_lib.py rewrites in the
+# library before the link (the banner is longer, so it cannot go in there). 1.1,
+# 1.2, 1.3 and Creature Isle ship the same object (Creature Isle's rebuilt header
+# has no exestr comments).
 CPU_DISP_EXESTR_SUBSTITUTION = (b"Version 5.0.1   Build 010525Z",
                                 b"Version 5.0.1 Beta  Build 010214Z")
 
@@ -558,26 +560,6 @@ def substitute_exestr(pe, old, new):
     if len(patched.rstrip(b'\x00')) > soh - ste:
         raise SystemExit("exestr substitution overflows SizeOfHeaders")
     pe.__data__[ste:soh] = patched[:soh - ste]
-
-
-# These seem to be differences in codegen between 5.0.115 build 010525Z and the
-# 5.0.1 beta build 010214Z BW1 shipped. Offsets are from the object's .text, which
-# each version places at its own address.
-CPU_DISP_CODEGEN = (
-    (0x003, b'\x83\xec\x08', b'\x83\xc4\xf8'),  # sub esp,8       -> add esp,-8
-    (0x08A, b'\x89\x45\xfc', b'\x89\x45\xf8'),  # mov [ebp-4],eax -> mov [ebp-8],eax
-    (0x08D, b'\x89\x55\xf8', b'\x89\x55\xfc'),  # mov [ebp-8],edx -> mov [ebp-4],edx
-    (0x095, b'\xc7\x45\xfc', b'\xc7\x45\xf8'),  # mov [ebp-4],0   -> mov [ebp-8],0
-    (0x09C, b'\xc7\x45\xf8', b'\xc7\x45\xfc'),  # mov [ebp-8],0   -> mov [ebp-4],0
-    (0x0A3, b'\x8b\x55\xfc', b'\x8b\x55\xf8'),  # mov edx,[ebp-4] -> mov edx,[ebp-8]
-    (0x0D0, b'\x8b\x55\xf8', b'\x8b\x55\xfc'),  # mov edx,[ebp-8] -> mov edx,[ebp-4]
-    (0x0F7, b'\x8b\x55\xf8', b'\x8b\x55\xfc'),  # mov edx,[ebp-8] -> mov edx,[ebp-4]
-    (0x138, b'\x8b\x55\xf8', b'\x8b\x55\xfc'),  # mov edx,[ebp-8] -> mov edx,[ebp-4]
-)
-BW1W110_CPU_DISP_TEXT = 0x008923C0
-BW1W120_CPU_DISP_TEXT = 0x008A25B0
-BW1W130_CPU_DISP_TEXT = 0x008A7730
-BW1WCI_CPU_DISP_TEXT = 0x008CD3B0
 
 
 def call_rel32(target):
@@ -878,7 +860,6 @@ def apply_BW1W100_patch(pe, cfg, out_dir, modules):
 
 
 def apply_BW1W110_patch(pe, cfg, out_dir, modules):
-    substitute_code(pe, BW1W110_CPU_DISP_TEXT, CPU_DISP_CODEGEN)
     substitute_exestr(pe, *CPU_DISP_EXESTR_SUBSTITUTION)
 
     ste = section_table_end(pe)
@@ -899,7 +880,6 @@ def apply_BW1W110_patch(pe, cfg, out_dir, modules):
 
 
 def apply_BW1W120_patch(pe, cfg, out_dir, modules):
-    substitute_code(pe, BW1W120_CPU_DISP_TEXT, CPU_DISP_CODEGEN)
     restore_calls(pe, BW1W120_SAFEDISC_CALLS)
     substitute_exestr(pe, *CPU_DISP_EXESTR_SUBSTITUTION)
 
@@ -934,7 +914,6 @@ def apply_BW1W120_patch(pe, cfg, out_dir, modules):
 
 
 def apply_BW1W130_patch(pe, cfg, out_dir, modules):
-    substitute_code(pe, BW1W130_CPU_DISP_TEXT, CPU_DISP_CODEGEN)
     restore_calls(pe, BW1W130_SAFEDISC_CALLS)
     substitute_exestr(pe, *CPU_DISP_EXESTR_SUBSTITUTION)
 
@@ -1006,7 +985,6 @@ BW1WCI_PADDING = load_padding_rows("BW1WCI")
 
 def apply_BW1WCI_patch(path):
     pe = pefile.PE(data=bytearray(Path(path).read_bytes()))
-    substitute_code(pe, BW1WCI_CPU_DISP_TEXT, CPU_DISP_CODEGEN)
     restore_calls(pe, BW1WCI_PADDING)
     Path(path).write_bytes(pe.write())
     pe.close()

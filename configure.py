@@ -183,7 +183,8 @@ config.lld_link_tag = "bw1-decomp-029"
 # Static libraries to pull verbatim CRT objects from (see LibObject). They are
 # not committed and not downloaded — you must supply them yourself: place each
 # .lib at orig/libs/<package>/<lib>.lib. See the README for how to obtain them.
-# icc-5.0.115 is not the 5.0.1 beta build 010214Z BW1 used, but it is a close match.
+# icc-5.0.115 is not the 5.0.1 beta build 010214Z BW1 used, but it is a close match:
+# see patched_static_libs below.
 # A "<package>:<lib>" value reads orig/libs/<package>/<lib>.lib under another id:
 # LHAudio was linked against the SP4 libcmt (Rich header build 8797) in every
 # version, including 1.20 whose runblack and LHMultiplayer use SP5's.
@@ -202,6 +203,10 @@ config.static_libs = {
     "BW1W130": {"msvcrtd": "msvc6.5", "OLDNAMES": "msvc6.5", "libcmt_lhlog": "msvc7.0:libcmt", "libcmt": "msvc6.5", "libcmt64": "msvc6.4:libcmt", "libcpmt": "msvc6.5", "libcimt": "msvc6.0", "amaths": "amaths-2.0", "dxguid": "directx7.0/lib", "dinput": "directx7.0/lib", "libircmt": "icc-5.0.115"},
     "BW1WCI": {"msvcrtd": "msvc6.5", "OLDNAMES": "msvc6.5", "libc": "msvc6.5", "libcmt_lhlog": "msvc6.4:libcmt", "libcmt": "msvc6.5", "libcmt64": "msvc6.4:libcmt", "libcpmt": "msvc6.5", "libcimt": "msvc6.0", "amaths": "amaths-2.0", "dxguid": "directx7.0/lib", "dinput": "directx7.0/lib", "libircmt": "icc-5.0.115"},
 }[config.version]
+# icc-5.0.115's cpu_disp_mt.obj differs from the beta's in ten code bytes: tools/patch_lib.py
+# writes the build's copy of the library with the beta's, so the object that is linked is also
+# the one objdiff compares with the game's.
+config.patched_static_libs = ["libircmt"]
 # OLDNAMES maps the CRT's old names (fileno, chdir, ...) onto the underscored ones. The original
 # link searched it after LIBCMT: libcmt's functions the game called only by those names come in
 # libcmt's second pass, after AMaths, in the order the game first called them.

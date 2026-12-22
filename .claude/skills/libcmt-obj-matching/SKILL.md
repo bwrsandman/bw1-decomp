@@ -118,9 +118,11 @@ the split start is auto-repaired by `loop`; by hand, shrink that symbol (below).
   (`align:16` for `memcpy`, `87disp`, ...), or it lands at the previous object's
   end and shifts every call after it.
 - **`cpu_disp_mt.obj` is ICC 5.0.1 beta's** in 1.10, 1.20, 1.30 and Creature Isle.
-  The build links 5.0.115's, and `tools/post_link_patch.py` substitutes the beta's
-  code bytes (and its exestr banner, where the header keeps one) at the object's
-  `.text` address in each version.
+  The build links 5.0.115's with the beta's code bytes: `tools/patch_lib.py` writes
+  them into the build's copy of the library (configure.py `patched_static_libs`), by
+  symbol, so the linked object and objdiff's are the shipped one in every version.
+  `tools/post_link_patch.py` substitutes the beta's exestr banner, where the header
+  keeps one.
 - **BW1WCI's config was ported** from 1.20 by `tools/port_version.py`, which finds each CRT
   object by its own bytes, and has since been fixed by hand: keep it in step with the
   `version-backport` skill like BW1W130, never re-emit it. Give an object the port left

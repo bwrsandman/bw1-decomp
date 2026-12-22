@@ -194,6 +194,10 @@ class ProjectConfig:
         # are extracted at build time (see LibObject). The .LIB and extracted
         # .obj are build artifacts.
         self.static_libs: Dict[str, str] = {}
+        # Static libraries (static_libs ids) that stand in for a release the user cannot
+        # supply: tools/patch_lib.py writes the build's copy, giving the members it lists
+        # the bytes of the ones the game linked.
+        self.patched_static_libs: List[str] = []
         # Extra compilers downloaded alongside the main one. Maps a
         # compiler_version (e.g. "ICC/5.0.1") to the (tool, tag) pair that
         # download_tool.py fetches it with.
@@ -970,6 +974,11 @@ def generate_build_ninja(
             f'shutil.copyfile(sys.argv[1],sys.argv[2])" $in $out',
             description="COPY $out",
         )
+        n.rule(
+            name="patch_lib",
+            command="$python tools/patch_lib.py $lib $in $out",
+            description="PATCH $out",
+        )
         for lib_id, package in config.static_libs.items():
             # The .lib always lands at build/lib/<lib_id>.lib: it is both the
             # member-extraction source and the sha-checked build artifact.
@@ -988,7 +997,16 @@ def generate_build_ninja(
                     f"(see docs/getting_started.md)."
                 )
             lib_members[lib_id] = lib_member_names(local)
-            n.build(outputs=archive, rule="copy_lib", inputs=local)
+            if lib_id in config.patched_static_libs:
+                n.build(
+                    outputs=archive,
+                    rule="patch_lib",
+                    inputs=local,
+                    implicit=["tools/patch_lib.py", "tools/decomp_binary.py"],
+                    variables={"lib": lib_id},
+                )
+            else:
+                n.build(outputs=archive, rule="copy_lib", inputs=local)
         n.newline()
 
     # Extract verbatim members up front, even while bootstrapping without a

@@ -102,8 +102,11 @@ See [Dependencies](dependencies.md) first.
    use: its `cpu_disp_mt.obj` has the same section layout and differs only in
    ten code bytes across nine sites (a stack adjust, and the `[ebp-4]`/`[ebp-8]`
    locals swapped) plus the compiler banner in the `.drectve`.
-   `tools/post_link_patch.py` rewrites both, so the image still hashes clean —
-   delete those two patches if a 010214Z copy ever surfaces.
+   `tools/patch_lib.py` rewrites the code bytes in the build's copy of the
+   library (`build/lib/libircmt.lib`), so the object that is linked, and that
+   objdiff compares, is the shipped one; the banner is longer in the beta, so
+   `tools/post_link_patch.py` rewrites that one in the image. The image still
+   hashes clean — delete those two patches if a 010214Z copy ever surfaces.
 
    The compiler is downloaded automatically (see below) and ships the libraries
    with it, so the simplest source is `build/compilers/ICC/5.0.1/lib/`:
