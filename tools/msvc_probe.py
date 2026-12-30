@@ -6,6 +6,7 @@ are compared per function with relocation fields masked, which is the same
 standard as a strict objdiff match on code bytes.
 """
 
+import functools
 import hashlib
 import os
 import re
@@ -22,16 +23,33 @@ from decomp_common import ROOT, resolve_unit
 REL32 = 0x14
 
 
-def ninja_command(target):
-    """The command Ninja runs to build target, as argv (split as its shell or cl's CRT would)."""
+@functools.lru_cache(maxsize=None)
+def _verify():
     import importlib.util
 
     spec = importlib.util.spec_from_file_location("decomp_verify", ROOT / "tools" / "decomp-verify.py")
     verify = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(verify)
+    return verify
+
+
+def ninja_command(target):
+    """The command Ninja runs to build target, as argv (split as its shell or cl's CRT would)."""
     out = subprocess.run(["ninja", "-t", "commands", "-s", target], cwd=ROOT, capture_output=True, text=True, check=True)
     # A patched MSVC 6 command sets CL6_MAP (tools/cl6_paths.py): run it through the launcher.
-    return cl6_paths.launcher(*cl6_paths.split_env(verify.command_words(out.stdout.strip().splitlines()[-1])))
+    return cl6_paths.launcher(*cl6_paths.split_env(_verify().command_words(out.stdout.strip().splitlines()[-1])))
+
+
+def _started(argv, cwd=ROOT):
+    """argv without a `cd /d DIR &&`, the directory to start it in instead, and the compiler's.
+
+    A unit with cl_dir is compiled from its own directory (decomp-verify.py's compiler_directory).
+    """
+    first = argv.index("--") + 1 if "--" in argv else 0
+    directory = _verify().compiler_directory(argv[first:], Path(cwd))
+    if argv[first].lower() == "cd":
+        return argv[:first] + argv[first + 4:], directory, directory
+    return argv, Path(cwd), directory
 
 
 def compile_command(unit):
@@ -82,24 +100,52 @@ OUTPUT_OPTIONS = ("/Yc", "/Yu", "/Fp", "/Fo", "/Fd", "/Z7", "/Zi", "/ZI", "/Zd")
 OUTPUT_OPTIONS += tuple("-" + option[1:] for option in OUTPUT_OPTIONS)
 
 
+def _on_disk(name, cwd):
+    """A file name from cwd in the case it has on disk: cl 7.0 lower-cases parts of some."""
+    if (Path(cwd) / name).exists():
+        return name
+    found = Path(cwd)
+    for part in name.split("/"):
+        entries = [] if (found / part).exists() or not found.is_dir() else found.iterdir()
+        found = next((e for e in entries if e.name.lower() == part.lower()), found / part)
+    return os.path.relpath(found, cwd).replace("\\", "/")
+
+
 def files_read(argv, cwd=ROOT):
     """Every file a compile reads, from a preprocessor (/E) run of it: cl 6 cannot list them."""
     argv = cl6_paths.launcher(*cl6_paths.split_env(argv))
     cl6_map = cl6_paths.launcher_map(argv)
+    argv, start, directory = _started(argv, cwd)
     words = [w for w in argv if w not in ("/c", "-c") and not w.startswith(OUTPUT_OPTIONS)]
-    out = subprocess.run(words + ["/E"], cwd=cwd, capture_output=True)
+    out = subprocess.run(words + ["/E"], cwd=start, capture_output=True)
     if out.returncode:
         raise RuntimeError("preprocessor run failed: " + " ".join(words[:3]))
+
+    def name(path):
+        checkout = cl6_map and cl6_paths.to_checkout(cl6_map, path)
+        if checkout:  # an original path: name the checkout file, relative to cwd like the others
+            path = os.path.relpath(cl6_paths.host_path(checkout), cwd)
+        elif directory != Path(cwd) and not re.match(r"[A-Za-z]:|[\\/]", path):
+            path = os.path.relpath(directory / path, cwd)
+        return _on_disk(path.replace("\\", "/"), cwd)
+
     names = [m.decode("latin-1").replace("\\\\", "\\") for m in LINE.findall(out.stdout)]
-    if cl6_map:  # original paths: name the checkout files, relative to cwd like the others
-        names = [os.path.relpath(cl6_paths.host_path(cl6_paths.to_checkout(cl6_map, n)), cwd)
-                 if cl6_paths.to_checkout(cl6_map, n) else n for n in names]
-    return list(dict.fromkeys(n.replace("\\", "/") for n in names))
+    return list(dict.fromkeys(name(n) for n in names))
 
 
 _private_pchs = {}
 _private_pch_locks = {}
 _lock = threading.Lock()
+
+
+def keep_pch_name(argv, pch, private):
+    """argv with CL6_MAP keeping the name of private, a copy of precompiled header pch, if it keeps
+    pch's: cl 7.0's c2.dll opens the header by that name (tools/project.py's cl6_pch_by_name)."""
+    cl6_map = cl6_paths.launcher_map(argv)
+    name, private_name = (cl6_paths.windows_path(Path(ROOT) / path) for path in (pch, private))
+    if cl6_map and (name, name) in cl6_paths._pairs(cl6_map):
+        return cl6_paths.with_pairs(argv, [(private_name, private_name)])
+    return argv
 
 
 def private_pch(pch, out_dir, src_root=None):
@@ -110,17 +156,22 @@ def private_pch(pch, out_dir, src_root=None):
     recompile units use their own copy. It is compiled again only when its command or a file
     it read last time differs.
     """
-    command = _redirect_includes(ninja_command(pch), src_root)
     private = os.path.join(out_dir, os.path.basename(pch))
+    command = keep_pch_name(_redirect_includes(ninja_command(pch), src_root), pch, private)
+    _, _, directory = _started(command)
+
+    def named(path):  # as the compiler finds it
+        return path if directory == ROOT else os.path.relpath(Path(ROOT) / path, directory)
+
     pdb = None
     for i, arg in enumerate(command):
         if arg.startswith("/Fp"):
-            command[i] = "/Fp" + private
+            command[i] = "/Fp" + named(private)
         elif arg.startswith("/Fo"):
-            command[i] = "/Fo" + private + ".o"
+            command[i] = "/Fo" + named(private + ".o")
         elif arg.startswith("/Fd"):
             pdb = os.path.join(out_dir, os.path.basename(arg[3:]))
-            command[i] = "/Fd" + pdb
+            command[i] = "/Fd" + named(pdb)
         elif src_root and arg.startswith("src/") and arg.endswith((".cpp", ".c")) and not cl6_paths.launcher_map(command):
             command[i] = os.path.join(src_root, arg)
 
@@ -198,7 +249,8 @@ def retarget(argv, source, new_source, new_obj, src_root=None):
 
 
 def run_compile(argv):
-    proc = subprocess.run(argv, cwd=ROOT, capture_output=True, text=True)
+    argv, start, _ = _started(argv)
+    proc = subprocess.run(argv, cwd=start, capture_output=True, text=True)
     errors = [l for l in (proc.stdout + proc.stderr).splitlines() if " error " in l or "fatal error" in l]
     return proc.returncode == 0, errors
 

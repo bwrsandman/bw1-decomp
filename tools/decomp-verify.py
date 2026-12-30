@@ -119,6 +119,19 @@ def command_words(command, windows=None):
     return words
 
 
+def compiler_directory(words, directory):
+    """The directory a command started in `directory` runs its compiler in.
+
+    A unit with cl_dir (tools/project.py), and its precompiled header, are compiled from their own
+    directory: wibo's -C, or `cd /d DIR &&` on Windows. The compiler's relative paths start there.
+    """
+    if [w.lower() for w in words[:2]] == ['cmd', '/c']:
+        words = words[2:]
+    if words[1:2] == ['-C'] or [w.lower() for w in words[:2]] == ['cd', '/d']:
+        return absolute_path(words[2], directory)
+    return directory
+
+
 def changed_paths(root, since=None):
     commands = [
         ['diff', '--name-only', '--no-renames', '-z'],
@@ -161,6 +174,8 @@ def compile_edges(records, root, windows=None):
         # original paths (tools/cl6_paths.py): read them as the checkout directories.
         env, words = cl6_paths.split_env(command_words(record['command'], windows))
         cl6_map = env.get(cl6_paths.MAP_VARIABLE)
+        # Ninja names the source and the output from its own directory, cl everything else from cl's.
+        cl_directory = compiler_directory(words, directory)
 
         def checkout(value):
             path = cl6_map and cl6_paths.to_checkout(cl6_map, value)
@@ -194,7 +209,7 @@ def compile_edges(records, root, windows=None):
         pch = None
         if any(w.startswith(('/Yu', '-Yu')) for w in words):
             # Kept as spelled: it names the Ninja target too (see below).
-            pch = absolute_path(pchs[-1], directory) if pchs else None
+            pch = absolute_path(pchs[-1], cl_directory) if pchs else None
         else:
             shared += pchs
         if any(w.startswith(('/Yc', '-Yc')) for w in words):
@@ -202,8 +217,8 @@ def compile_edges(records, root, windows=None):
         # Ninja node names remain case-sensitive even on Windows. Never derive
         # them from a normcase filesystem key (nor rewrite their slash spelling).
         edge = Edge(source, output, directory, record['command'], record['output'],
-                    tuple(dict.fromkeys(canonical(p, directory) for p in roots)), tuple(forced),
-                    tuple(canonical(p, directory) for p in shared), pch)
+                    tuple(dict.fromkeys(canonical(p, cl_directory) for p in roots)), tuple(forced),
+                    tuple(canonical(p, cl_directory) for p in shared), pch)
         if output in outputs:
             if outputs[output] != edge:
                 raise ValueError(f'Conflicting compiler edges for {output}')
@@ -360,8 +375,10 @@ def select_edges(edges, root, changed=None, unit=None, source=None, pchs=None):
     pchs = pchs or {}
     sources = {p for p in changed if p.suffix.lower() in SOURCE_SUFFIXES}
     headers = {p for p in changed if p.suffix.lower() in HEADER_SUFFIXES}
+    # tools/ holds the build's own sources (wibo_dlls in tools/project.py), never a unit's.
+    units = {p for p in sources if canonical('tools', root) not in p.parents}
     problems = [f'Unregistered changed/new source: {p}'
-                for p in sorted(sources - {e.source for e in edges} - set(pchs))]
+                for p in sorted(units - {e.source for e in edges} - set(pchs))]
     problems += [f'Deleted source: {p}' for p in sorted(sources) if not p.is_file()]
     # No need to scan the tree when only source files changed.
     if headers:

@@ -125,6 +125,10 @@ def redirected(verify, edge, outdir, pchs):
             word = "/Fp" + str(pch)
         result.append(word)
     argvs = [cl6_paths.launcher(env, result)]
+    if pch:
+        import msvc_probe
+
+        argvs = [msvc_probe.keep_pch_name(argvs[0], edge.pch, pch)]
     if label:
         # label-objects.py <target .o> <compiled .o>: Ninja's object is the last word.
         if len(label) < 2 or verify.canonical(label[-1], cwd) != edge.output:

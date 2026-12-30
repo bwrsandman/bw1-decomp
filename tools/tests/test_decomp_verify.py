@@ -91,6 +91,23 @@ class CommandTests(Fixture):
         with self.assertRaisesRegex(ValueError, 'PCH-producing'):
             verify.compile_edges([use, create], self.root, True)
 
+    def test_unit_compiled_from_its_own_directory_resolves_paths_there(self):
+        compiler = ('../../cl.exe /I ../../include /FIpch.h /Yupch.h /Fp../../build/pch.pch /Zi /c a.cpp '
+                    '/Fo../../build/a.o /Fd../../build/a/pch.pdb')
+        for start, windows in (("CL6_MAP='Z:\\x=C:\\x' wibo -C src/lib ", False),
+                               ('cmd /c set "CL6_MAP=C:\\x=D:\\x" && cd /d src/lib && ', True),
+                               ('cmd /c cd /d src/lib && ', True)):
+            with self.subTest(start=start):
+                record = {'file': 'src/lib/a.cpp', 'directory': str(self.root), 'output': 'build/a.o',
+                          'command': start + compiler}
+                (a,) = verify.compile_edges([record], self.root, windows)
+                self.assertEqual(a.directory, self.root)
+                self.assertEqual(a.source, verify.canonical('src/lib/a.cpp', self.root))
+                self.assertEqual(a.output, verify.canonical('build/a.o', self.root))
+                self.assertEqual(a.roots, (verify.canonical('include', self.root),))
+                self.assertEqual(a.pch, verify.canonical('build/pch.pch', self.root))
+                self.assertEqual(a.shared_outputs, (verify.canonical('build/a/pch.pdb', self.root),))
+
     def test_precompiled_header_older_than_a_file_it_reads_is_stale(self):
         a = self.edge('a', flags='/FIpch.h /Yupch.h /Fpbuild/pch.pch')
         pch = self.write('build/pch.pch')
@@ -191,6 +208,17 @@ class IncludeTests(Fixture):
         self.assertEqual(selected, [a])
         self.assertTrue(any('Unregistered' in p for p in problems))
         self.assertTrue(any('Deleted' in p for p in problems))
+
+    def test_source_of_the_build_itself_is_formatted_but_not_a_unit(self):
+        a = self.edge('a')
+        tool = self.write('tools/wibo/dll.c')
+        _, files, problems = verify.select_edges([a], self.root, {a.source, tool})
+        self.assertEqual(problems, [])
+        self.assertEqual(files, {a.source, tool})
+        # A directory of that name anywhere else holds units.
+        unit = self.write('src/tools/new.cpp')
+        _, _, problems = verify.select_edges([a], self.root, {tool, unit})
+        self.assertEqual(problems, [f'Unregistered changed/new source: {unit}'])
 
     def test_changed_precompiled_header_source_selects_its_users(self):
         a = self.edge('a', flags='/FIpch.h /Yupch.h /Fpbuild/pch.pch')

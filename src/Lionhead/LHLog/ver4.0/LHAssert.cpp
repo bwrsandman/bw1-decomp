@@ -40,7 +40,6 @@
 #define IDC_PRIORITY              1045
 #define IDC_IGNORE_ALL_GREEN      1046
 
-#define LH_ASSERT_FILE_SIZE    50
 #define LH_ASSERT_TEXT_SIZE    300
 #define LH_ASSERT_DETAILS_SIZE 502
 
@@ -52,7 +51,7 @@ enum LH_ASSERT_ERROR
 
 struct LHAssertInfo
 {
-	char          File[LH_ASSERT_FILE_SIZE]; /* 0x0 */
+	char          File[50];                  /* 0x0 */
 	char          Text[LH_ASSERT_TEXT_SIZE]; /* 0x32 */
 	unsigned long Line;                      /* 0x160 */
 	char          Code[LH_ASSERT_TEXT_SIZE]; /* 0x164 */

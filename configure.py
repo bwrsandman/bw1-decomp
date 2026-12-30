@@ -698,6 +698,9 @@ msvc70_version = "MSVC/7.0"
 lhlog_compiler_version = msvc70_version if config.version in ("BW1W120", "BW1W130") else config.linker_version
 if lhlog_compiler_version == msvc70_version:
     config.extra_compilers[msvc70_version] = ("compilers_msvc70", "release")
+    # cl 7.0 signs a precompiled header it creates with a random number from CryptoAPI, through
+    # ADVAPI32!CryptAcquireContextA. wibo 1.2.0 has only CryptAcquireContextW, so cl stops there.
+    config.wibo_dlls[msvc70_version] = [Path("tools/wibo/advapi32.c")]
 # The released Lionhead headers (Libs\LHALL\RELEASED\Headers): the game and the other libraries
 # included a library's headers from there, as that library had last released them. LH3DLib's own
 # units were built in its development directory and saw its development headers instead
@@ -1051,9 +1054,8 @@ lhaudio_pch = PrecompiledHeader("LHAudioPCH.h", "src/Lionhead/LHAudio/ver7.0/LHA
 
 # LHLogR.dll's precompiled header: its units' uninitialised statics sit in .bss in reverse order
 # of first mention, as only /Yu lays them out, in the same order in 1.10 (MSVC 6) and 1.20
-# (MSVC 7.0), whose name hashes differ. MSVC 7.0's /Yc does not run under wibo, so the units
-# 1.20 and 1.30 build from within their directory (cl_dir) go without it.
-lhlog_pch = PrecompiledHeader("LHLogPCH.h", "src/Lionhead/LHLog/ver4.0/LHLogPCH.cpp") if lhlog_compiler_version != msvc70_version else None
+# (MSVC 7.0), whose name hashes differ.
+lhlog_pch = PrecompiledHeader("LHLogPCH.h", "src/Lionhead/LHLog/ver4.0/LHLogPCH.cpp")
 
 # LHMultiplayerR.dll's precompiled header, the StdAfx.h of a Win32 DLL project: its units'
 # uninitialised statics sit in .bss in reverse order of first mention, as only /Yu lays them out.
@@ -2517,7 +2519,7 @@ config.libs = [
         "progress_category": "sdk",
         "objects": [
             Object(Matching, "Lionhead/LHLog/ver4.0/ErrorCodes.cpp", pch=lhlog_pch),
-            Object(NonMatching, "Lionhead/LHLog/ver4.0/LHAssert.cpp", pch=lhlog_pch),
+            Object(Matching, "Lionhead/LHLog/ver4.0/LHAssert.cpp", pch=lhlog_pch),
             Object(Matching, "Lionhead/LHLog/ver4.0/LHDebugStack.cpp", pch=lhlog_pch),
             Object(NonMatching, "Lionhead/LHLog/ver4.0/LHGenLog.cpp", pch=lhlog_pch),
             Object(Matching, "Lionhead/LHLog/ver4.0/LHLogProps.cpp", pch=lhlog_pch),

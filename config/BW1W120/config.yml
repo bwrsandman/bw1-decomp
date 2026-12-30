@@ -4278,6 +4278,14 @@ modules:
   splits: config/BW1W120/LHLog/splits.txt
   generate_exports: true
   generate_imports: true
+  add_relocations:
+  # chkstk.obj names this address twice: a large stack frame calls __chkstk, _alloca calls __alloca_probe.
+    - source: 0x100015E6
+      type: x86_rel32
+      target: __chkstk
+    - source: 0x10012BD9
+      type: x86_rel32
+      target: __chkstk
 
 - object: LHMultiplayerR.dll
   hash: 4042119212fb6a5da6d736b059347f340eb4cd17

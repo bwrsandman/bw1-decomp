@@ -89,7 +89,8 @@ class Object:
             "pch": None,
             # MSVC: directory to run cl from, passing it the source's file name alone (and every
             # other path relative to the directory), as a build that compiled from within the
-            # directory did: __FILE__ is then the file name.
+            # directory did: __FILE__ is then the file name. The unit's precompiled header is
+            # built from there too.
             "cl_dir": None,
             # Rename the compiled object's initializer labels after the target split's names
             # (tools/label-objects.py) right after cl, so symbols.txt need not follow cl's
@@ -325,6 +326,13 @@ class ProjectConfig:
         # directories as original paths, and the compiler opens them in the checkout.
         self.cl6_map: List[Tuple[Path, str]] = []
         self.cl6_compilers: Tuple[str, ...] = ("MSVC/6.4", "MSVC/6.5", "MSVC/7.0")
+        # Those of cl6_compilers whose c2.dll, which is not patched, opens a unit's precompiled
+        # header by the full name c1xx gives it: the header is its own original path.
+        self.cl6_pch_by_name: Tuple[str, ...] = ("MSVC/7.0",)
+        # Sources of DLLs that wibo loads in place of its own while a compiler version creates a
+        # precompiled header, for functions wibo does not have: {compiler version: [source]}. Each
+        # is named after the DLL it replaces.
+        self.wibo_dlls: Dict[str, List[Path]] = {}
 
     def validate(self) -> None:
         required_attrs = [
@@ -456,6 +464,16 @@ def cl6_flags(config: "ProjectConfig", flags: List[str], overrides: Optional[Dic
     for i, flag in enumerate(result[:-1]):
         if flag == "/I":
             result[i + 1] = cl6_original(config, result[i + 1], overrides) or result[i + 1]
+    return result
+
+
+# cl flags with every /I directory as cl finds it from cl_dir. An original path stays as it is.
+def cl_dir_flags(flags: List[str], cl_dir: Path) -> List[str]:
+    result = list(flags)
+    for i, flag in enumerate(result[:-1]):
+        original = re.match(r"[A-Za-z]:\\", result[i + 1])
+        if flag == "/I" and not original and not Path(result[i + 1]).is_absolute():
+            result[i + 1] = os.path.relpath(result[i + 1], cl_dir)
     return result
 
 
@@ -1140,9 +1158,9 @@ def generate_build_ninja(
         if config.cl6_map:
             n.variable("cl6_map", cl6_map_value(config).replace("$", "$$"))
             cl6_env = 'cmd /c set "CL6_MAP=$cl6_map" && ' if is_windows() else "CL6_MAP='$cl6_map' "
-        # A unit with cl_dir runs cl from that directory ($cl_chdir: wibo's -C; $cl_cd: cd on
-        # Windows), and $cl_up leads from it back to the build's working directory. All three are
-        # empty for every other unit.
+        # A unit with cl_dir, and its precompiled header, run cl from that directory ($cl_chdir:
+        # wibo's -C; $cl_cd: cd on Windows), and $cl_up leads from it back to the build's working
+        # directory. All three are empty for every other unit.
         cl_from_dir = cl if cl.is_absolute() else f"${{cl_up}}{cl}"
         n.comment("CL build (MSVC / clang-cl)")
         n.rule(
@@ -1160,10 +1178,33 @@ def generate_build_ninja(
         n.comment("Precompiled header (MSVC /Yc)")
         n.rule(
             name="cl_pch",
-            command=f"${{env}}{cl6_env}{cl_prefix}{wrapper_cmd}{cl} /nologo $cflags /Yc$pch_header /Fp$out /c $cl_src /Fo$pch_obj",
+            command=f"${{env}}{cl6_env}${{cl_cd}}{cl_prefix}{wrapper_cmd}${{cl_chdir}}{cl_from_dir} /nologo $cflags /Yc$pch_header /Fp${{cl_up}}$out /c $cl_src /Fo${{cl_up}}$pch_obj",
             description="PCH $out",
         )
         n.newline()
+        # {compiler version: DLLs built from its config.wibo_dlls}, in a directory of their own:
+        # wibo loads a DLL it finds on WIBO_PATH instead of its own module of that name.
+        wibo_dlls: Dict[str, List[Path]] = {}
+        if config.wibo_dlls and wrapper is not None and wrapper.name == "wibo":
+            n.comment("DLL replacing one of wibo's own (see wibo_dlls)")
+            n.rule(
+                name="wibo_dll",
+                command=f"{wrapper_cmd}{cl} /nologo /O2 /c $in /Fo$out.obj"
+                f" && {lld_link} /nologo /dll /noentry /nodefaultlib /noimplib /safeseh:no /machine:x86 /out:$out $out.obj",
+                description="WIBO $out",
+            )
+            for compiler_version, sources in config.wibo_dlls.items():
+                for source in sources:
+                    dll = config.out_path() / "wibo" / compiler_version / f"{Path(source).stem}.dll"
+                    n.build(
+                        outputs=dll,
+                        rule="wibo_dll",
+                        inputs=source,
+                        variables={"compiler_version": Path(config.linker_version)},
+                        implicit=[*cl_implicit, *lld_link_implicit],
+                    )
+                    wibo_dlls.setdefault(compiler_version, []).append(dll)
+            n.newline()
         # With /Zi, /Yu needs a PDB with the name of the one that built the PCH,
         # holding its types: each unit gets its own copy to write to.
         n.comment("Copy of a precompiled header's PDB for one unit")
@@ -1568,8 +1609,8 @@ def generate_build_ninja(
         used_compiler_versions: Set[str] = set()
         source_inputs: List[Path] = []
         source_added: Set[Path] = set()
-        # Precompiled header outputs already emitted -> the flags they were built with
-        shared_pchs: Dict[Path, str] = {}
+        # Precompiled header outputs already emitted -> the flags and cl_dir they were built with
+        shared_pchs: Dict[Path, Tuple[str, Optional[Path]]] = {}
         missing_source: List[str] = []
         missing_config: List[str] = []
         linker_provided_units: Set[str] = set(config.linker_provided_units or [])
@@ -1632,14 +1673,29 @@ def generate_build_ninja(
             )
 
             cl6_overrides = obj.options["cl6_map"] if cl6 else None
+            pch = obj.options["pch"]
+            pch_out = None
+            if config.platform == "pe" and pch is not None:
+                pch_out = config.out_path() / Path(pch["source"]).with_suffix(".pch")
+                if cl6 and obj.options["compiler_version"] in config.cl6_pch_by_name:
+                    cl6_overrides = {**(cl6_overrides or {}), pch_out: cl6_windows_path(pch_out)}
+            cl_dir = Path(obj.options["cl_dir"]) if obj.options["cl_dir"] else None
+
+            # A path as cl is given it, from the directory it runs in.
+            def cl_path(path: Union[str, Path]) -> Path:
+                return Path(path) if cl_dir is None else Path(os.path.relpath(path, cl_dir))
 
             def cl_source(path: Union[str, Path]) -> str:
-                original = cl6_original(config, path, cl6_overrides) if cl6 else None
-                return make_flags_str([original or serialize_path(Path(path))])
+                original = cl6_original(config, path, cl6_overrides) if cl6 and cl_dir is None else None
+                return make_flags_str([original or serialize_path(cl_path(path))])
 
             if cl6:
                 cflags = cl6_flags(config, cflags, cl6_overrides)
                 all_cflags = cflags + cl6_flags(config, extra_cflags, cl6_overrides)
+                cflags_str = make_flags_str(all_cflags)
+            if cl_dir is not None:
+                cflags = cl_dir_flags(cflags, cl_dir)
+                all_cflags = cl_dir_flags(all_cflags, cl_dir)
                 cflags_str = make_flags_str(all_cflags)
 
             if config.platform == "pe":
@@ -1649,25 +1705,34 @@ def generate_build_ninja(
                     "env": obj.options["env"] or "",
                     "cl_exe": obj.options["compiler_exe"] or "cl.exe",
                 }
-                cl6_map_variable = {}
                 if cl6_overrides:
-                    cl6_map_variable["cl6_map"] = cl6_map_value(config, cl6_overrides).replace("$", "$$")
+                    cl_variables["cl6_map"] = cl6_map_value(config, cl6_overrides).replace("$", "$$")
+                if cl_dir is not None:
+                    if wrapper is not None and wrapper.name == "wibo":
+                        cl_variables["cl_chdir"] = f"-C {serialize_path(cl_dir)} "
+                    elif is_windows() and wrapper is None:
+                        cl_variables["cl_cd"] = f"{'' if config.cl6_map else CHAIN}cd /d {serialize_path(cl_dir)} && "
+                    else:
+                        sys.exit(f"{obj.name}: cl_dir needs wibo, or cl run natively on Windows")
+                    cl_variables["cl_up"] = os.path.join(os.path.relpath(".", cl_dir), "")
                 unit_implicit = list(cl_implicit)
                 unit_order_only: List[Union[str, Path]] = ["pre-compile"]
                 pdb = Path(f"{obj.src_obj_path}.pdb")
-                pch = obj.options["pch"]
                 if pch is not None:
                     header = pch["header"]
-                    pch_out = config.out_path() / Path(pch["source"]).with_suffix(".pch")
                     # A /Zi or /ZI unit needs its own copy of the PDB that built the PCH (C2858,
                     # C2859). cl writes PDB file names in lower case.
                     pch_pdb = pch_out.with_name(pch_out.stem.lower() + ".pdb") if {"/Zi", "/ZI"} & set(cflags) else None
-                    pch_cflags_str = make_flags_str(cflags + ([f"/Fd{pch_pdb}"] if pch_pdb else []))
+                    pch_cflags_str = make_flags_str(cflags + ([f"/Fd{cl_path(pch_pdb)}"] if pch_pdb else []))
                     if pch_out in shared_pchs:
-                        if shared_pchs[pch_out] != pch_cflags_str:
-                            sys.exit(f"{obj.name}: precompiled header {pch_out} is shared by units with other flags")
+                        if shared_pchs[pch_out] != (pch_cflags_str, cl_dir):
+                            sys.exit(
+                                f"{obj.name}: precompiled header {pch_out} is shared by units with other flags or cl_dir"
+                            )
                     else:
-                        shared_pchs[pch_out] = pch_cflags_str
+                        shared_pchs[pch_out] = (pch_cflags_str, cl_dir)
+                        pch_dlls = wibo_dlls.get(obj.options["compiler_version"], [])
+                        pch_env = f"WIBO_PATH={shlex.quote(str(cl_path(pch_dlls[0].parent)))} " if pch_dlls else ""
                         n.comment(f"{pch['source']}: precompiled header {header}")
                         n.build(
                             outputs=pch_out,
@@ -1676,13 +1741,13 @@ def generate_build_ninja(
                             implicit_outputs=[pch_out.with_suffix(".pch.o"), *([pch_pdb] if pch_pdb else [])],
                             variables={
                                 **cl_variables,
-                                **cl6_map_variable,
+                                "env": cl_variables["env"] + pch_env,
                                 "cflags": pch_cflags_str,
                                 "cl_src": cl_source(pch["source"]),
                                 "pch_header": header,
                                 "pch_obj": pch_out.with_suffix(".pch.o"),
                             },
-                            implicit=cl_implicit,
+                            implicit=[*cl_implicit, *pch_dlls],
                             order_only="pre-compile",
                         )
                     if pch_pdb:
@@ -1690,37 +1755,20 @@ def generate_build_ninja(
                         n.build(outputs=pdb, rule="copy_pdb", inputs=pch_pdb)
                         unit_order_only.append(pdb)
                     # extra_cflags differing from the PCH's flags override them (cl warns C4652).
-                    pch_flags = [*([f"/FI{header}"] if pch.get("forced", True) else []), f"/Yu{header}", f"/Fp{pch_out}"]
+                    pch_flags = [
+                        *([f"/FI{header}"] if pch.get("forced", True) else []),
+                        f"/Yu{header}",
+                        f"/Fp{cl_path(pch_out)}",
+                    ]
                     unit_implicit.append(pch_out)
                     cflags_str = make_flags_str(all_cflags + pch_flags)
                 n.comment(f"{obj.name}: {lib_name} (linked {obj.completed})")
                 unit_variables = {
                     **cl_variables,
-                    **cl6_map_variable,
                     "cflags": cflags_str,
                     "cl_src": cl_source(src_path),
                     "pdb": pdb,
                 }
-                cl_dir = obj.options["cl_dir"]
-                if cl_dir is not None:
-                    if pch is not None:
-                        sys.exit(f"{obj.name}: cl_dir does not support a precompiled header")
-                    cl_dir = serialize_path(Path(cl_dir))
-                    if wrapper is not None and wrapper.name == "wibo":
-                        unit_variables["cl_chdir"] = f"-C {cl_dir} "
-                    elif is_windows() and wrapper is None:
-                        unit_variables["cl_cd"] = f"{'' if config.cl6_map else CHAIN}cd /d {cl_dir} && "
-                    else:
-                        sys.exit(f"{obj.name}: cl_dir needs wibo, or cl run natively on Windows")
-                    unit_variables["cl_up"] = os.path.join(os.path.relpath(".", cl_dir), "")
-                    dir_cflags = list(all_cflags)
-                    for i, flag in enumerate(dir_cflags[:-1]):
-                        # An original path (cl6) stays as it is.
-                        original = re.match(r"[A-Za-z]:\\", dir_cflags[i + 1])
-                        if flag == "/I" and not original and not Path(dir_cflags[i + 1]).is_absolute():
-                            dir_cflags[i + 1] = os.path.relpath(dir_cflags[i + 1], cl_dir)
-                    unit_variables["cflags"] = make_flags_str(dir_cflags)
-                    unit_variables["cl_src"] = make_flags_str([Path(src_path).name])
                 cl_rule = "cl"
                 label_objects = obj.options["label_objects"]
                 if label_objects is None:
